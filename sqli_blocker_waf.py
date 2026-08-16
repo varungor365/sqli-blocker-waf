@@ -5,14 +5,22 @@ Acts as reverse proxy to detect and block SQL injection attacks
 """
 
 from flask import Flask, request, Response, jsonify
-import requests
-import re
-from datetime import datetime
+import hashlib
 import logging
-from collections import defaultdict
+import os
+import re
+import secrets
 import time
+import uuid
+from collections import defaultdict
+from datetime import datetime
+from urllib.parse import unquote_plus, urlencode
+
+import requests
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = int(os.getenv("WAF_MAX_BODY_BYTES", "1048576"))
+REQUEST_TIMEOUT = float(os.getenv("WAF_REQUEST_TIMEOUT", "10"))
 
 # Configure logging
 logging.basicConfig(
@@ -97,9 +105,15 @@ class SQLiDetector:
         if not input_string:
             return False, None
         
-        # URL decode
-        decoded = requests.utils.unquote(input_string)
-        
+        # Decode repeatedly enough to catch common double-encoding without
+        # allowing unbounded work on attacker-controlled input.
+        decoded = input_string
+        for _ in range(2):
+            next_value = unquote_plus(decoded)
+            if next_value == decoded:
+                break
+            decoded = next_value
+
         # Check against patterns
         for i, pattern in enumerate(self.compiled_patterns):
             if pattern.search(decoded):
@@ -122,19 +136,31 @@ class SQLiDetector:
                     'pattern': pattern
                 })
         
-        # Check POST data
-        if request_obj.method == 'POST':
+        # Check request bodies for all methods that may carry content. The
+        # recursive JSON walk avoids crashes on arrays and scalar JSON values.
+        if request_obj.method in {'POST', 'PUT', 'PATCH', 'DELETE'}:
             try:
                 if request_obj.is_json:
-                    data = request_obj.get_json()
-                    for key, value in data.items():
+                    data = request_obj.get_json(silent=True)
+
+                    def walk_json(value, location='json_body'):
+                        if isinstance(value, dict):
+                            for key, nested in value.items():
+                                yield from walk_json(nested, f'{location}.{str(key)[:128]}')
+                        elif isinstance(value, list):
+                            for index, nested in enumerate(value[:256]):
+                                yield from walk_json(nested, f'{location}[{index}]')
+                        else:
+                            yield location, value
+
+                    for location, value in walk_json(data):
                         is_sqli, pattern = self.detect_sqli(str(value))
                         if is_sqli:
                             threats.append({
                                 'location': 'json_body',
-                                'parameter': key,
+                                'parameter': location,
                                 'value': value,
-                                'pattern': pattern
+                                'pattern': pattern,
                             })
                 else:
                     for param, value in request_obj.form.items():
@@ -144,10 +170,10 @@ class SQLiDetector:
                                 'location': 'form_data',
                                 'parameter': param,
                                 'value': value,
-                                'pattern': pattern
+                                'pattern': pattern,
                             })
-            except:
-                pass
+            except (TypeError, ValueError):
+                logging.debug('Unable to inspect request body', exc_info=True)
         
         # Check headers (especially User-Agent, Referer)
         suspicious_headers = ['User-Agent', 'Referer', 'Cookie']
@@ -197,7 +223,7 @@ def waf_filter():
     """WAF filtering on all requests"""
     
     detector.stats['total_requests'] += 1
-    client_ip = request.remote_addr
+    client_ip = request.remote_addr or 'unknown'
     
     # Rate limiting
     if not detector.check_rate_limit(client_ip):
@@ -221,7 +247,7 @@ def waf_filter():
         return jsonify({
             'error': 'Security Violation',
             'message': 'SQL injection attempt detected and blocked',
-            'incident_id': datetime.now().strftime('%Y%m%d%H%M%S')
+            'incident_id': uuid.uuid4().hex
         }), 403
 
 
@@ -229,25 +255,21 @@ def log_attack(client_ip, request_obj, threats):
     """Log SQL injection attack"""
     
     timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    
-    logging.warning("="*70)
-    logging.warning(f"🚨 SQL INJECTION ATTEMPT BLOCKED")
-    logging.warning("="*70)
-    logging.warning(f"Time: {timestamp}")
-    logging.warning(f"Client IP: {client_ip}")
-    logging.warning(f"Method: {request_obj.method}")
-    logging.warning(f"URL: {request_obj.url}")
-    logging.warning(f"User-Agent: {request_obj.headers.get('User-Agent', 'Unknown')}")
-    logging.warning(f"\nThreats detected:")
-    
+
+    logging.warning("SQL injection attempt blocked")
+    logging.warning("time=%s client_ip=%s method=%s path=%s", timestamp, client_ip, request_obj.method, request_obj.path)
+
     for threat in threats:
-        logging.warning(f"  Location: {threat['location']}")
-        logging.warning(f"  Parameter: {threat['parameter']}")
-        logging.warning(f"  Malicious Value: {threat['value']}")
-        logging.warning(f"  Matched Pattern: {threat['pattern']}")
-        logging.warning("")
-    
-    logging.warning("="*70)
+        value = str(threat.get('value', ''))
+        fingerprint = hashlib.sha256(value.encode('utf-8', errors='replace')).hexdigest()[:16]
+        logging.warning(
+            "location=%s parameter=%s value_length=%d value_fingerprint=%s pattern=%s",
+            str(threat.get('location', ''))[:64],
+            str(threat.get('parameter', ''))[:128],
+            len(value),
+            fingerprint,
+            str(threat.get('pattern', ''))[:128],
+        )
 
 
 @app.route('/', defaults={'path': ''})
@@ -255,34 +277,36 @@ def log_attack(client_ip, request_obj, threats):
 def proxy(path):
     """Proxy requests to backend server"""
     
-    # Build backend URL
-    url = f"{BACKEND_SERVER}/{path}"
-    
-    # Forward query parameters
-    if request.args:
-        url += '?' + '&'.join([f"{k}={v}" for k, v in request.args.items()])
-    
-    # Prepare headers
-    headers = {key: value for key, value in request.headers if key != 'Host'}
-    
+    # Build a correctly encoded backend URL while preserving repeated query keys.
+    url = f"{BACKEND_SERVER.rstrip('/')}/{path.lstrip('/')}"
+    query = urlencode(request.args.items(multi=True))
+    if query:
+        url = f"{url}?{query}"
+
+    # Do not forward hop-by-hop headers or the public Host header to the backend.
+    hop_by_hop = {
+        'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+        'te', 'trailers', 'transfer-encoding', 'upgrade', 'host',
+    }
+    headers = {key: value for key, value in request.headers if key.lower() not in hop_by_hop}
+
     try:
-        # Forward request to backend
-        if request.method == 'GET':
-            resp = requests.get(url, headers=headers)
-        elif request.method == 'POST':
-            resp = requests.post(url, headers=headers, data=request.get_data())
-        elif request.method == 'PUT':
-            resp = requests.put(url, headers=headers, data=request.get_data())
-        elif request.method == 'DELETE':
-            resp = requests.delete(url, headers=headers)
-        else:
-            resp = requests.request(request.method, url, headers=headers, data=request.get_data())
-        
-        # Return backend response
-        return Response(resp.content, status=resp.status_code, headers=dict(resp.headers))
-    
-    except requests.exceptions.RequestException as e:
-        logging.error(f"Backend connection error: {e}")
+        resp = requests.request(
+            request.method,
+            url,
+            headers=headers,
+            data=request.get_data(cache=False),
+            timeout=REQUEST_TIMEOUT,
+            allow_redirects=False,
+        )
+        response_headers = {
+            key: value for key, value in resp.headers.items()
+            if key.lower() not in hop_by_hop and key.lower() not in {'content-encoding', 'content-length'}
+        }
+        return Response(resp.content, status=resp.status_code, headers=response_headers)
+
+    except requests.exceptions.RequestException as exc:
+        logging.error("Backend connection error: %s", exc)
         return jsonify({
             'error': 'Backend Error',
             'message': 'Could not connect to backend server'
@@ -291,8 +315,12 @@ def proxy(path):
 
 @app.route('/_waf/stats')
 def waf_stats():
-    """WAF statistics dashboard"""
-    
+    """WAF statistics dashboard, protected when WAF_STATS_TOKEN is configured."""
+    configured_token = os.getenv('WAF_STATS_TOKEN')
+    supplied_token = request.headers.get('X-WAF-Stats-Token')
+    if configured_token and not secrets.compare_digest(supplied_token or '', configured_token):
+        return jsonify({'error': 'Not found'}), 404
+
     return jsonify({
         'total_requests': detector.stats['total_requests'],
         'blocked_requests': detector.stats['blocked_requests'],
@@ -398,10 +426,14 @@ if __name__ == '__main__':
     parser.add_argument('--port', type=int, default=5000, help='WAF port (default: 5000)')
     parser.add_argument('--backend', default='http://localhost:8080', help='Backend server URL')
     parser.add_argument('--rate-limit', type=int, default=100, help='Requests per minute limit')
+    parser.add_argument('--stats-token', help='Token required for /_waf/stats')
     parser.add_argument('--create-test-app', action='store_true', help='Create vulnerable test app')
     
     args = parser.parse_args()
     
+    if args.stats_token:
+        os.environ['WAF_STATS_TOKEN'] = args.stats_token
+
     if args.create_test_app:
         create_vulnerable_test_app()
         print("\n[*] Test the WAF:")
@@ -422,4 +454,4 @@ if __name__ == '__main__':
     print(f"Statistics: http://localhost:{args.port}/_waf/stats")
     print("="*70 + "\n")
     
-    app.run(host='0.0.0.0', port=args.port, debug=False)
+    app.run(host='127.0.0.1', port=args.port, debug=False)
